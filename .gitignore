@@ -1,0 +1,4 @@
+renders/
+generator/work_*/
+__pycache__/
+*.pyc

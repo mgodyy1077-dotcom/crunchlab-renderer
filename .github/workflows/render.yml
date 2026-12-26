@@ -1,0 +1,191 @@
+name: Render Crunch Lab Short
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: "Simulation scenario"
+        required: true
+        default: "random"
+        type: choice
+        options:
+          - random
+          - press
+          - marbles
+          - crystal
+          - dominoes
+      seed:
+        description: "Deterministic seed (leave blank for auto)"
+        required: false
+        default: ""
+        type: string
+      duration_sec:
+        description: "Duration in seconds (at 30 fps)"
+        required: false
+        default: "15"
+        type: string
+      callback_url:
+        description: "Optional n8n webhook URL to POST finished video JSON"
+        required: false
+        default: ""
+        type: string
+      title:
+        description: "Optional title override"
+        required: false
+        default: ""
+        type: string
+      description:
+        description: "Optional description override"
+        required: false
+        default: ""
+        type: string
+      tags:
+        description: "Optional comma-separated tags override"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: crunchlab-render-${{ inputs.scenario || 'random' }}-${{ inputs.seed || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      BLENDER_VERSION: "5.3.1"
+      BLENDER_SERIES: "5.3"
+      BLENDER_TARBALL: "blender-5.3.1-linux-x64.tar.xz"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Blender ${{ env.BLENDER_VERSION }} tarball
+        id: blender-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/blender-cache
+          key: blender-${{ env.BLENDER_VERSION }}-linux-x64-v1
+
+      - name: Install system dependencies (ffmpeg, numpy, Blender runtime libs)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            ffmpeg python3-numpy xz-utils curl jq \
+            libxrender1 libxi6 libxkbcommon0 libsm6 libxxf86vm1 libxfixes3 libgl1
+
+      - name: Download and extract Blender ${{ env.BLENDER_VERSION }}
+        run: |
+          mkdir -p /tmp/blender-cache /tmp/blender-bin
+          TAR_PATH="/tmp/blender-cache/${BLENDER_TARBALL}"
+          if [ ! -s "${TAR_PATH}" ]; then
+            echo "Downloading Blender ${BLENDER_VERSION}..."
+            curl -fSL --retry 3 --retry-delay 5 \
+              "https://download.blender.org/release/Blender${BLENDER_SERIES}/${BLENDER_TARBALL}" \
+              -o "${TAR_PATH}" || \
+            curl -fSL --retry 3 --retry-delay 5 \
+              "https://ftp.halifax.rwth-aachen.de/blender/release/Blender${BLENDER_SERIES}/${BLENDER_TARBALL}" \
+              -o "${TAR_PATH}"
+          else
+            echo "Using cached Blender tarball: ${TAR_PATH}"
+          fi
+          tar -xf "${TAR_PATH}" -C /tmp/blender-bin --strip-components=1
+          echo "/tmp/blender-bin" >> "$GITHUB_PATH"
+          /tmp/blender-bin/blender --version
+
+      - name: Render 3D physics Short & synthesize ASMR audio
+        id: render
+        env:
+          INPUT_SCENARIO: ${{ inputs.scenario }}
+          INPUT_SEED: ${{ inputs.seed }}
+          INPUT_DURATION: ${{ inputs.duration_sec }}
+          OVERRIDE_TITLE: ${{ inputs.title }}
+          OVERRIDE_DESCRIPTION: ${{ inputs.description }}
+          OVERRIDE_TAGS: ${{ inputs.tags }}
+        run: |
+          set -euo pipefail
+          SCENARIO="${INPUT_SCENARIO:-random}"
+          if [ -z "${INPUT_SEED}" ]; then
+            SEED="$(date -u +%s)"
+          elif [[ "${INPUT_SEED}" =~ ^[0-9]+$ ]]; then
+            SEED="${INPUT_SEED}"
+          else
+            SEED="$(python3 -c 'import hashlib,sys; print(int(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:8], 16))' "${INPUT_SEED}")"
+          fi
+
+          DURATION="${INPUT_DURATION:-15}"
+          FRAMES=$(( DURATION * 30 ))
+          echo "Resolved parameters: scenario=${SCENARIO} seed=${SEED} duration=${DURATION}s frames=${FRAMES}"
+
+          chmod +x generator/make_short.sh
+          BLENDER_BIN="/tmp/blender-bin/blender" OUT_DIR="${PWD}/renders" \
+            ./generator/make_short.sh "${SEED}" "${SCENARIO}" "${FRAMES}" 450 8
+
+          MP4_PATH=$(ls -1 "${PWD}/renders/"*.mp4 | head -n 1)
+          JSON_PATH=$(ls -1 "${PWD}/renders/"*.json | head -n 1)
+
+          echo "mp4_path=${MP4_PATH}" >> "$GITHUB_OUTPUT"
+          echo "json_path=${JSON_PATH}" >> "$GITHUB_OUTPUT"
+          echo "seed=${SEED}" >> "$GITHUB_OUTPUT"
+          echo "scenario=${SCENARIO}" >> "$GITHUB_OUTPUT"
+
+          ffprobe -v error -show_entries format=duration,size,bit_rate -show_entries stream=codec_name,width,height,r_frame_rate,sample_rate -of default=noprint_wrappers=1 "${MP4_PATH}"
+
+      - name: Publish MP4 as GitHub Release asset
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="render-${{ github.run_id }}"
+          MP4_PATH="${{ steps.render.outputs.mp4_path }}"
+          JSON_PATH="${{ steps.render.outputs.json_path }}"
+          TITLE=$(jq -r '.title' "${JSON_PATH}")
+          SCENARIO=$(jq -r '.scenario' "${JSON_PATH}")
+          SEED="${{ steps.render.outputs.seed }}"
+
+          gh release create "${TAG}" "${MP4_PATH}" "${JSON_PATH}" \
+            --title "Crunch Lab #${{ github.run_number }}: ${SCENARIO} (seed ${SEED})" \
+            --notes "Automated 3D physics ASMR Short render.\n\n- **Title:** ${TITLE}\n- **Scenario:** ${SCENARIO}\n- **Seed:** ${SEED}\n- **Run:** ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          VIDEO_URL=$(gh release view "${TAG}" --json assets --jq '.assets[] | select(.name | endswith(".mp4")) | .url' | head -n 1)
+          echo "video_url=${VIDEO_URL}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Published asset: ${VIDEO_URL}"
+
+      - name: POST result JSON to n8n callback webhook
+        if: ${{ inputs.callback_url != '' }}
+        env:
+          CALLBACK_URL: ${{ inputs.callback_url }}
+          JSON_PATH: ${{ steps.render.outputs.json_path }}
+          VIDEO_URL: ${{ steps.release.outputs.video_url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          with open(os.environ["JSON_PATH"], "r", encoding="utf-8") as fp:
+              meta = json.load(fp)
+          payload = {
+              "title": meta["title"],
+              "description": meta["description"],
+              "tags": meta["tags"],
+              "scenario": meta["scenario"],
+              "seed": str(meta["seed"]),
+              "video_url": os.environ["VIDEO_URL"],
+              "run_url": os.environ["RUN_URL"],
+          }
+          with open("/tmp/callback_payload.json", "w", encoding="utf-8") as fp:
+              json.dump(payload, fp)
+          PY
+
+          if ! curl -sS -f --retry 3 --retry-delay 5 --max-time 30 \
+            -X POST -H "Content-Type: application/json" \
+            -d @/tmp/callback_payload.json \
+            "${CALLBACK_URL}"; then
+            echo "::warning::Callback POST to n8n webhook failed (release asset is still published)."
+          fi
